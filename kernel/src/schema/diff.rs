@@ -11,9 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use delta_kernel_derive::internal_api;
 
-use super::{
-    ColumnMetadataKey, ColumnName, DataType, MetadataKey, MetadataValue, StructField, StructType,
-};
+use super::{ColumnMetadataKey, ColumnName, DataType, MetadataValue, StructField, StructType};
 use crate::expressions::joined_column_name;
 
 /// Represents the difference between two schemas
