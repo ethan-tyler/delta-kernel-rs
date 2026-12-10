@@ -55,6 +55,7 @@ pub(crate) mod data_skipping;
 pub(crate) mod field_classifiers;
 pub mod log_replay;
 pub(crate) mod metrics;
+mod parsed_stats;
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod scan_plan;
 pub mod state;
@@ -113,9 +114,9 @@ pub use crate::parallel::parallel_scan_metadata::{
 ///
 /// Most consumers should pick one of the named constructors:
 /// - [`Self::json_only`] (default) -- JSON stats only.
-/// - [`Self::all_struct`] -- all struct stats without JSON synthesis. Compatible checkpoints omit
-///   JSON stats; commits and checkpoints without compatible structured stats pass existing JSON
-///   through.
+/// - [`Self::all_struct`] -- all struct stats without JSON synthesis. Checkpoints read JSON stats
+///   when needed to replace temporal bounds. Commits and checkpoints without compatible structured
+///   stats pass existing JSON through.
 /// - [`Self::struct_columns`] -- selected struct stats with the same JSON behavior.
 /// - [`Self::all`] -- both representations.
 /// - [`Self::none`] -- neither, AND disables internal data skipping. Unlike the other four
@@ -138,6 +139,9 @@ pub struct StatsOptions {
     /// Whether a VARIANT column's min/max statistic is requested. See
     /// [`Self::with_variant_min_max_stats`].
     pub(crate) variant_min_max: bool,
+
+    /// Whether temporal data min/max bounds in the Delta log are trusted.
+    pub(crate) temporal_min_max_trusted: bool,
 
     /// Whether Geometry bounding-box statistics are requested. See
     /// [`Self::with_geometry_min_max_stats`].
@@ -182,6 +186,7 @@ impl Default for StatsOptions {
             synthesize_json: true,
             struct_stats: StructStats::None,
             variant_min_max: false,
+            temporal_min_max_trusted: true,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: false,
         }
@@ -189,14 +194,24 @@ impl Default for StatsOptions {
 }
 
 impl StatsOptions {
+    /// Controls whether temporal data min/max bounds can be used for pruning and parsed output.
+    ///
+    /// Defaults to true. Set to false for tables whose historical JSON statistics may contain
+    /// physical calendar encodings. Row counts, null counts, non-temporal bounds, and partition
+    /// values remain available. This option does not validate or rewrite raw JSON stats.
+    pub fn with_temporal_min_max_trusted(mut self, trusted: bool) -> Self {
+        self.temporal_min_max_trusted = trusted;
+        self
+    }
+
     /// JSON only. Equivalent to [`Default::default`].
     pub fn json_only() -> Self {
         Self::default()
     }
 
-    /// All struct stats without JSON synthesis. Compatible checkpoints omit JSON stats and avoid
-    /// per-batch `ToJson`; commits and checkpoints without compatible structured stats pass
-    /// existing JSON through.
+    /// All struct stats without JSON synthesis. Checkpoints read JSON when needed to replace
+    /// temporal bounds and avoid per-batch `ToJson`. Commits and checkpoints without compatible
+    /// structured stats pass existing JSON through.
     pub fn all_struct() -> Self {
         Self {
             synthesize_json: false,
@@ -899,8 +914,14 @@ impl Scan {
         // The read schema is the typed shape this scan can consume, not evidence that the
         // checkpoint contains `stats_parsed`. Checkpoint discovery validates availability and
         // restores `add.stats` before opening the reader when the structured field is incompatible.
-        let can_replace_json_with_structured_stats =
-            !self.stats.synthesize_json && self.state_info.physical_stats_read_schema().is_some();
+        let can_replace_json_with_structured_stats = !self.stats.synthesize_json
+            && self
+                .state_info
+                .physical_stats_read_schema()
+                .is_some_and(|schema| {
+                    !self.stats.temporal_min_max_trusted
+                        || !parsed_stats::has_temporal_bounds(schema)
+                });
         let checkpoint_schema = if skip_stats || can_replace_json_with_structured_stats {
             CHECKPOINT_READ_SCHEMA_NO_JSON_STATS.clone()
         } else {
@@ -933,6 +954,7 @@ impl Scan {
         log_replay::ScanStatsOptions {
             skip_stats: self.skip_stats(),
             synthesize_json: self.stats.synthesize_json,
+            temporal_min_max_trusted: self.stats.temporal_min_max_trusted,
         }
     }
 
@@ -1290,7 +1312,7 @@ impl Scan {
     /// Builds a predicate for row group skipping in checkpoint and sidecar parquet files.
     ///
     /// The scan predicate is rewritten into a data-skipping form scoped under the `add` action:
-    /// data-column references become `add.stats_parsed.{minValues,maxValues,nullCount}.<col>` and
+    /// Non-temporal data-column references become `add.stats_parsed.{minValues,maxValues,nullCount}.<col>` and
     /// partition references become `add.partitionValues_parsed.<col>`, so the parquet reader's row
     /// group filter can use footer statistics to skip row groups that cannot contain matching
     /// files. See [`as_checkpoint_skipping_predicate`] for the rewrite and its data-stat IS NULL
@@ -1302,7 +1324,9 @@ impl Scan {
     /// preserving three-valued logic while allowing independently decisive supported arms to
     /// prune.
     fn build_actions_meta_predicate(&self) -> Option<PredicateRef> {
-        let PhysicalPredicate::Some(ref predicate, _) = self.state_info.physical_predicate else {
+        let PhysicalPredicate::Some(ref predicate, ref predicate_schema) =
+            self.state_info.physical_predicate
+        else {
             return None;
         };
         // Skipping needs either data-column stats or partition values to rewrite against; a
@@ -1321,6 +1345,9 @@ impl Scan {
         let mut floating_partition_columns = HashSet::new();
         if let Some(schema) = self.state_info.physical_partition_schema.as_ref() {
             for field in schema.fields() {
+                if parsed_stats::is_temporal(field.data_type()) {
+                    continue;
+                }
                 let column = ColumnName::new([field.name()]);
                 if field.data_type() == &DataType::FLOAT || field.data_type() == &DataType::DOUBLE {
                     floating_partition_columns.insert(column.clone());
@@ -1328,11 +1355,24 @@ impl Scan {
                 partition_columns.insert(column);
             }
         }
+        // Checkpoint footer pruning precedes normalization. Typed temporal leaves are not
+        // logical calendar values, so only the post-normalization filter may use them.
+        let physical_stats_columns = self
+            .state_info
+            .eligible_physical_stats_columns
+            .iter()
+            .filter(|column| {
+                !predicate_schema
+                    .field_at(column)
+                    .is_ok_and(|field| parsed_stats::is_temporal(field.data_type()))
+            })
+            .cloned()
+            .collect();
         let skipping_pred = as_checkpoint_skipping_predicate(
             predicate,
             &partition_columns,
             &floating_partition_columns,
-            &self.state_info.eligible_physical_stats_columns,
+            &physical_stats_columns,
         )?;
 
         let mut prefixer = PrefixColumns {

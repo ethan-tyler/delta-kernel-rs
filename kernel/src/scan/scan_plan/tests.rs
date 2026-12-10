@@ -22,6 +22,9 @@ use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
 use crate::unit_test_utils::load_test_table;
 use crate::{Engine, KernelResult, PredicateRef, Snapshot};
 
+#[path = "temporal_tests.rs"]
+mod temporal_tests;
+
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
 // and fileConstantValues, while the declarative path returns them in an add struct.
 fn normalized_metadata_batch(
@@ -469,13 +472,11 @@ const PARTITION_PARSED_FIELDS: &[&str] = &["add.partitionValues_parsed.part"];
     PartitionValuesOptions::with_struct(),
     &[ADD_FIELDS, PARTITION_PARSED_FIELDS]
 )]
-#[should_panic(expected = "requested JSON stats must be populated")]
 #[case::all_string_map(
     StatsOptions::all(),
     PartitionValuesOptions::string_map_only(),
     &[ADD_FIELDS, ALL_STATS_PARSED_FIELDS, JSON_STATS_FIELDS]
 )]
-#[should_panic(expected = "requested JSON stats must be populated")]
 #[case::all_with_struct(
     StatsOptions::all(),
     PartitionValuesOptions::with_struct(),
@@ -649,22 +650,29 @@ fn declarative_metadata_output_options_across_log_shapes(
 }
 
 #[rstest]
-#[case::v1(
-    LogState::with_latest_version(2).with_checkpoint_at([2]),
-    FeatureSet::new()
-)]
-#[case::v2(
-    LogState::with_latest_version(2)
-        .with_checkpoint_at([2])
-        .with_sidecars_if_enabled(None),
-    FeatureSet::new().v2_checkpoint()
-)]
-// TODO: https://github.com/delta-io/delta-kernel-rs/issues/3040
+// JSON-only scans do not request a parsed-stats schema (upstream issue #3040).
 #[should_panic(expected = "requested JSON stats must be populated")]
+#[case::v1_json_only(
+    LogState::with_latest_version(2).with_checkpoint_at([2]),
+    FeatureSet::new(), StatsOptions::json_only()
+)]
+#[case::v1_all(
+    LogState::with_latest_version(2).with_checkpoint_at([2]),
+    FeatureSet::new(), StatsOptions::all()
+)]
+#[should_panic(expected = "requested JSON stats must be populated")]
+#[case::v2_json_only(
+    LogState::with_latest_version(2).with_checkpoint_at([2]).with_sidecars_if_enabled(None),
+    FeatureSet::new().v2_checkpoint(), StatsOptions::json_only()
+)]
+#[case::v2_all(
+    LogState::with_latest_version(2).with_checkpoint_at([2]).with_sidecars_if_enabled(None),
+    FeatureSet::new().v2_checkpoint(), StatsOptions::all()
+)]
 fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
     #[case] log_state: LogState,
     #[case] features: FeatureSet,
-    #[values(StatsOptions::json_only(), StatsOptions::all())] stats: StatsOptions,
+    #[case] stats: StatsOptions,
 ) {
     assert_metadata_output_options(
         log_state,

@@ -9,6 +9,10 @@ use url::Url;
 
 use super::data_skipping::DataSkippingFilter;
 use super::metrics::ScanMetrics;
+use super::parsed_stats::{
+    has_temporal_bounds, json_stats_projection, parsed_stats_expr, PreparedStatsEvaluator,
+    SAFE_STATS,
+};
 use super::state_info::{ResolvedPhysicalStatsSchemas, StateInfo};
 use super::{PhysicalPredicate, ScanMetadata, COMMIT_READ_SCHEMA};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
@@ -46,6 +50,13 @@ pub(crate) struct ScanStatsOptions {
     /// is left null on such checkpoints; engines that consume `stats_parsed` directly
     /// avoid reading JSON stats in checkpoints and the per-batch `ToJson` cost.
     pub(crate) synthesize_json: bool,
+    /// Whether temporal data min/max may be used, including bounds parsed from JSON.
+    #[serde(default = "default_temporal_min_max_trusted")]
+    pub(crate) temporal_min_max_trusted: bool,
+}
+
+fn default_temporal_min_max_trusted() -> bool {
+    true
 }
 
 impl Default for ScanStatsOptions {
@@ -53,6 +64,7 @@ impl Default for ScanStatsOptions {
         Self {
             skip_stats: false,
             synthesize_json: true,
+            temporal_min_max_trusted: true,
         }
     }
 }
@@ -253,12 +265,13 @@ impl ScanLogReplayProcessor {
     ) -> KernelResult<Self> {
         let CheckpointReadInfo {
             has_stats_parsed,
-            has_partition_values_parsed,
+            has_partition_values_parsed: _,
             checkpoint_read_schema,
         } = checkpoint_info.clone();
         let ScanStatsOptions {
             skip_stats,
             synthesize_json,
+            temporal_min_max_trusted,
         } = stats_options;
 
         // Create metrics first so we can pass them to DataSkippingFilter
@@ -326,34 +339,71 @@ impl ScanLogReplayProcessor {
             )
         };
 
-        Ok(Self {
-            data_skipping_filter,
-            // Commit transform: parse JSON for stats, MapToStruct for partition values
-            commit_transform: engine.evaluation_handler().new_expression_evaluator(
-                COMMIT_READ_SCHEMA.clone(),
+        let new_transform = |input_schema: SchemaRef, has_stats_parsed| {
+            let prepared = json_stats_projection(
+                &input_schema,
+                stats_schema_for_transform.as_ref(),
+                has_stats_parsed,
+                temporal_min_max_trusted,
+            )?;
+            let (input_schema, prepare) = match prepared {
+                Some((schema, expr)) => {
+                    let evaluator = engine.evaluation_handler().new_expression_evaluator(
+                        input_schema,
+                        expr,
+                        schema.clone().into(),
+                    )?;
+                    (schema, Some(evaluator))
+                }
+                None => (input_schema, None),
+            };
+            // ToJson requires a typed column: engines need its schema to serialize nested
+            // fields. Materialize the sanitized struct before the final Add projection.
+            let (input_schema, prepare) = match stats_schema_for_transform
+                .as_ref()
+                .filter(|schema| has_stats_parsed && synthesize_json && has_temporal_bounds(schema))
+            {
+                Some(stats) => {
+                    let (schema, expr) = ProjectionStructPatchBuilder::new(&input_schema)
+                        .append(
+                            StructField::nullable(SAFE_STATS, stats.as_ref().clone()),
+                            parsed_stats_expr(stats, true, temporal_min_max_trusted),
+                        )
+                        .build()?;
+                    let transform = engine.evaluation_handler().new_expression_evaluator(
+                        input_schema,
+                        expr,
+                        schema.clone().into(),
+                    )?;
+                    let prepare: Arc<dyn ExpressionEvaluator> = match prepare {
+                        Some(prepare) => Arc::new(PreparedStatsEvaluator { prepare, transform }),
+                        None => transform,
+                    };
+                    (schema, Some(prepare))
+                }
+                None => (input_schema, prepare),
+            };
+            let transform = engine.evaluation_handler().new_expression_evaluator(
+                input_schema,
                 get_add_transform_expr(
                     stats_schema_for_transform.clone(),
-                    false,
-                    skip_stats,
-                    synthesize_json,
-                    partition_schema_for_transform.clone(),
-                    false,
-                ),
-                output_schema.clone().into(),
-            )?,
-            // Checkpoint transform: read pre-parsed columns directly when available
-            checkpoint_transform: engine.evaluation_handler().new_expression_evaluator(
-                checkpoint_read_schema,
-                get_add_transform_expr(
-                    stats_schema_for_transform,
                     has_stats_parsed,
                     skip_stats,
                     synthesize_json,
-                    partition_schema_for_transform,
-                    has_partition_values_parsed,
+                    partition_schema_for_transform.clone(),
+                    temporal_min_max_trusted,
                 ),
-                output_schema.into(),
-            )?,
+                output_schema.clone().into(),
+            )?;
+            Ok::<Arc<dyn ExpressionEvaluator>, KernelError>(match prepare {
+                Some(prepare) => Arc::new(PreparedStatsEvaluator { prepare, transform }),
+                None => transform,
+            })
+        };
+        Ok(Self {
+            data_skipping_filter,
+            commit_transform: new_transform(COMMIT_READ_SCHEMA.clone(), false)?,
+            checkpoint_transform: new_transform(checkpoint_read_schema, has_stats_parsed)?,
             stats_output_projection,
             seen_file_keys,
             state_info,
@@ -905,37 +955,28 @@ fn build_stats_output_projection(
     )?))
 }
 
-/// Build the add transform expression with optional stats and partition value parsing.
+/// Build scan rows from physical Add fields, normalized stats, and map-derived partitions.
 ///
-/// # Parameters
-/// - `physical_stats_read_schema`: Schema for parsing stats from JSON for data skipping and
-///   structured output, or None if structured stats are not needed.
-/// - `has_stats_parsed`: Whether checkpoint has pre-parsed stats_parsed column. When true and
-///   `synthesize_json` is true, stats output uses `COALESCE(add.stats, ToJson(add.stats_parsed))`
-///   so that `ScanFile.stats` is populated even when the checkpoint lacks JSON stats
-///   (writeStatsAsJson=false).
-/// - `skip_stats`: When true, replaces the stats column with a null literal, avoiding reads of the
-///   JSON stats column in checkpoint parquet files.
-/// - `synthesize_json`: When false, disables the `ToJson(add.stats_parsed)` fallback regardless of
-///   `has_stats_parsed`. Compatible parsed-stats checkpoints produce null JSON stats and can omit
-///   the JSON stats column; JSON-only checkpoints and commits retain `add.stats` as fallback input.
-/// - `partition_schema`: Schema of typed partition columns for data skipping, or None if partition
-///   value parsing is not needed.
-/// - `has_partition_values_parsed`: Whether the source carries a native `partitionValues_parsed`
-///   column (checkpoint). When true it is read directly; otherwise the struct is reconstructed from
-///   the `partitionValues` string map.
-///
-/// The transform includes `stats_parsed` only when `physical_stats_read_schema` is Some,
-/// and `partitionValues_parsed` only when `partition_schema` is Some.
-/// Stats are output using physical column names.
+/// `physical_stats_read_schema` selects parsed stats for skipping/output. `has_stats_parsed`
+/// selects the native checkpoint source for non-temporal leaves. `skip_stats` suppresses all
+/// stats output; `synthesize_json` fills absent JSON from the sanitized typed column.
+/// `partition_schema` enables map parsing independently of stats output.
+/// `temporal_min_max_trusted` controls temporal data bounds from either log representation.
 fn get_add_transform_expr(
     physical_stats_read_schema: Option<SchemaRef>,
     has_stats_parsed: bool,
     skip_stats: bool,
     synthesize_json: bool,
     partition_schema: Option<SchemaRef>,
-    has_partition_values_parsed: bool,
+    temporal_min_max_trusted: bool,
 ) -> ExpressionRef {
+    let parsed_stats = physical_stats_read_schema.as_ref().map(|schema| {
+        if has_stats_parsed && synthesize_json && has_temporal_bounds(schema) {
+            col!(SAFE_STATS)
+        } else {
+            parsed_stats_expr(schema, has_stats_parsed, temporal_min_max_trusted)
+        }
+    });
     let stats_expr = if skip_stats {
         Arc::new(null_lit(DataType::STRING))
     } else if has_stats_parsed && synthesize_json {
@@ -943,7 +984,10 @@ fn get_add_transform_expr(
         // serializing stats_parsed so ScanFile.stats is populated either way.
         Arc::new(Expression::coalesce([
             col!("add.stats"),
-            Expression::unary(UnaryExpressionOp::ToJson, col!("add.stats_parsed")),
+            parsed_stats
+                .clone()
+                .map(|stats| Expression::unary(UnaryExpressionOp::ToJson, stats))
+                .unwrap_or_else(|| null_lit(DataType::STRING)),
         ]))
     } else if has_stats_parsed {
         // The compatible checkpoint projection can omit add.stats when JSON output is disabled.
@@ -966,29 +1010,15 @@ fn get_add_transform_expr(
         ])),
     ];
 
-    // Add stats_parsed when needed for data skipping or connector output.
-    if let Some(stats_schema) = physical_stats_read_schema {
-        let stats_parsed_expr = if has_stats_parsed {
-            // Checkpoint has stats_parsed column - read directly
-            col!("add.stats_parsed")
-        } else {
-            // No stats_parsed available (JSON log files) - parse JSON
-            Expression::parse_json(col!("add.stats"), stats_schema)
-        };
-        fields.push(Arc::new(stats_parsed_expr));
+    if let Some(stats_parsed) = parsed_stats {
+        fields.push(Arc::new(stats_parsed));
     }
-
-    // Add partitionValues_parsed when partition columns are needed for data skipping or for the
-    // engine-facing typed output column.
+    // Partition strings are protocol-logical even when typed checkpoint leaves are rebased.
     if partition_schema.is_some() {
-        let pv_parsed_expr = if has_partition_values_parsed {
-            // Checkpoint carries a native partitionValues_parsed column - read it directly.
-            col!("add.partitionValues_parsed")
-        } else {
-            // No native column (JSON commit): reconstruct from the string map.
-            Expression::map_to_struct(col!("add.partitionValues"), MapToStructOptions::default())
-        };
-        fields.push(Arc::new(pv_parsed_expr));
+        fields.push(Arc::new(Expression::map_to_struct(
+            col!("add.partitionValues"),
+            MapToStructOptions::default(),
+        )));
     }
 
     Arc::new(Expression::struct_from(fields))
@@ -2404,7 +2434,7 @@ mod tests {
             false, // skip_stats
             true,  // synthesize_json
             partition_schema.clone(),
-            false, // has_partition_values_parsed
+            true, // temporal_min_max_trusted
         );
         assert_eq!(
             count_to_json(&with_synthesis),
@@ -2419,7 +2449,7 @@ mod tests {
             false, // skip_stats
             false, // synthesize_json
             partition_schema,
-            false, // has_partition_values_parsed
+            true, // temporal_min_max_trusted
         );
         assert_eq!(
             count_to_json(&without_synthesis),

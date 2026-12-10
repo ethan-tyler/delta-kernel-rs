@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 use url::Url;
 
 use super::data_skipping::as_sql_data_skipping_predicate_with_stats_columns;
+use super::parsed_stats::{json_stats_field, parsed_stats_expr};
 use super::state_info::StateInfo;
 use super::{PhysicalPredicate, Scan};
 use crate::actions::{
@@ -17,7 +18,7 @@ use crate::actions::{
 use crate::checkpoint::{CheckpointShape, CheckpointType};
 use crate::expressions::{
     col, column_name, joined_column_expr, lit, ColumnName, Expression as Expr, ExpressionRef,
-    MapToStructOptions, Predicate,
+    MapToStructOptions, Predicate, UnaryExpressionOp,
 };
 use crate::plans::ir::nodes::{DynamicScan, FileType, ScanFile};
 use crate::plans::ir::plan::Plan;
@@ -128,16 +129,16 @@ impl Scan {
     ///          add.* EXCEPT (
     ///            stats_parsed, partitionValues_parsed
     ///          ),
-    ///          add.stats_parsed AS stats_parsed,
-    ///          add.partitionValues_parsed AS partitionValues_parsed
+    ///          SAFE_STATS(add.stats_parsed, add.stats) AS stats_parsed,
+    ///          MAP_TO_STRUCT(add.partitionValues) AS partitionValues_parsed
     ///        ) AS add,
     ///        version, add.path IS NOT NULL AS is_add, file_key(add) AS key
     /// FROM checkpoint_actions
     /// WHERE add.path IS NOT NULL
     ///
-    /// When the checkpoint lacks native parsed metadata, `FROM_JSON(add.stats, physical_stats)`
-    /// and `MAP_TO_STRUCT(add.partitionValues, physical_partitions)` replace the corresponding
-    /// fields above. A parsed field is omitted when its schema is absent.
+    /// Temporal data bounds come from logical JSON, or become unknown when untrusted. Compatible
+    /// native stats supply non-temporal leaves; otherwise stats are parsed entirely from JSON.
+    /// Partitions always come from the logical string map. Parsed fields without a schema are omitted.
     fn checkpoint_arm(&self, shape: &CheckpointShape) -> KernelResult<PlanBuilder> {
         let log_segment = self.snapshot.log_segment();
         let physical_stats = self.state_info.physical_stats_read_schema();
@@ -175,11 +176,17 @@ impl Scan {
             }
         }?;
 
-        actions
+        let actions = with_stats_json(
+            actions,
+            physical_stats,
+            source_physical_stats.is_some(),
+            self.stats.temporal_min_max_trusted,
+        )?;
+        let actions = actions
             .filter(col!("add.path").is_not_null())?
             .project_patch(|patch| {
                 patch
-                    .with_parsed_add_stats(physical_stats)
+                    .with_parsed_add_stats(physical_stats, self.stats.temporal_min_max_trusted)
                     .with_parsed_add_partition_values(physical_partitions)
                     .append(
                         StructField::not_null(IS_ADD, DataType::BOOLEAN),
@@ -189,7 +196,21 @@ impl Scan {
                         FILE_ACTION_KEY_FIELD.clone(),
                         file_action_key_expr(|col| joined_column_expr!("add", col)),
                     )
+            })?;
+        if self.stats.synthesize_json && source_physical_stats.is_some() {
+            actions.project_patch(|patch| {
+                patch.replace_expr_at(
+                    [ADD_NAME],
+                    STATS,
+                    Expr::coalesce([
+                        col!("add.stats"),
+                        Expr::unary(UnaryExpressionOp::ToJson, col!("add.stats_parsed")),
+                    ]),
+                )
             })
+        } else {
+            Ok(actions)
+        }
     }
 
     /// Build the normalized commit JSON arm.
@@ -210,33 +231,42 @@ impl Scan {
     fn commit_arm(&self) -> KernelResult<PlanBuilder> {
         let log_segment = self.snapshot.log_segment();
         let commit_files = log_segment.commit_cover_version_tagged_scan_files()?;
-        PlanBuilder::scan_json(commit_files, &[VERSION], json_read_schema(true))?
-            .filter(Predicate::or(
-                col!("add.path").is_not_null(),
-                col!("remove.path").is_not_null(),
-            ))?
-            .project_patch(|patch| {
-                // Commits never carry source-native parsed columns, so normalize from the raw
-                // encodings.
-                patch
-                    .with_parsed_add_stats(self.state_info.physical_stats_read_schema())
-                    .with_parsed_add_partition_values(
-                        self.state_info.physical_partition_schema.as_ref(),
-                    )
-                    .append(
-                        StructField::not_null(IS_ADD, DataType::BOOLEAN),
-                        Expr::from(col!("add.path").is_not_null()),
-                    )
-                    .append(
-                        FILE_ACTION_KEY_FIELD.clone(),
-                        file_action_key_expr(|col| {
-                            Expr::coalesce([
-                                joined_column_expr!("add", col),
-                                joined_column_expr!("remove", col),
-                            ])
-                        }),
-                    )
-            })
+        let actions = PlanBuilder::scan_json(commit_files, &[VERSION], json_read_schema(true))?;
+        with_stats_json(
+            actions,
+            self.state_info.physical_stats_read_schema(),
+            false,
+            self.stats.temporal_min_max_trusted,
+        )?
+        .filter(Predicate::or(
+            col!("add.path").is_not_null(),
+            col!("remove.path").is_not_null(),
+        ))?
+        .project_patch(|patch| {
+            // Commits never carry source-native parsed columns, so normalize from the raw
+            // encodings.
+            patch
+                .with_parsed_add_stats(
+                    self.state_info.physical_stats_read_schema(),
+                    self.stats.temporal_min_max_trusted,
+                )
+                .with_parsed_add_partition_values(
+                    self.state_info.physical_partition_schema.as_ref(),
+                )
+                .append(
+                    StructField::not_null(IS_ADD, DataType::BOOLEAN),
+                    Expr::from(col!("add.path").is_not_null()),
+                )
+                .append(
+                    FILE_ACTION_KEY_FIELD.clone(),
+                    file_action_key_expr(|col| {
+                        Expr::coalesce([
+                            joined_column_expr!("add", col),
+                            joined_column_expr!("remove", col),
+                        ])
+                    }),
+                )
+        })
     }
 
     fn normalized_add_field(&self) -> KernelResult<StructField> {
@@ -401,6 +431,18 @@ fn sidecar_actions(
 
 // === Helpers ===
 
+fn with_stats_json(
+    actions: PlanBuilder,
+    physical_stats: Option<&SchemaRef>,
+    has_native: bool,
+    trusted: bool,
+) -> KernelResult<PlanBuilder> {
+    match json_stats_field(physical_stats, has_native, trusted) {
+        Some((field, expr)) => actions.project_patch(|patch| patch.append(field, expr)),
+        None => Ok(actions),
+    }
+}
+
 /// Read schema for JSON actions tagged with their log version.
 /// Commits include removes; JSON checkpoint leaves do not.
 fn json_read_schema(include_remove: bool) -> SchemaRef {
@@ -462,52 +504,42 @@ fn file_action_key_expr(key_col_expr: impl Fn(ColumnName) -> Expr) -> Expr {
 }
 
 trait ProjectionStructPatchBuilderExt<'a> {
-    /// Parses add stats, preferring a compatible parsed field.
+    /// Normalizes add stats using compatible native non-temporal leaves and logical JSON.
     ///
     /// When `physical_stats` is present, the input must contain either
     /// `add.stats_parsed` or the fallback `add.stats` JSON field.
-    fn with_parsed_add_stats(self, physical_stats: Option<&SchemaRef>) -> Self;
+    fn with_parsed_add_stats(self, physical_stats: Option<&SchemaRef>, trusted: bool) -> Self;
 
-    /// Parses add partition values when a compatible parsed field is not already present.
+    /// Parses add partition values from the logical string map.
     fn with_parsed_add_partition_values(self, physical_partitions: Option<&SchemaRef>) -> Self;
 }
 
 impl<'a> ProjectionStructPatchBuilderExt<'a> for ProjectionStructPatchBuilder<'a> {
-    fn with_parsed_add_stats(self, physical_stats: Option<&SchemaRef>) -> Self {
-        let has_stats_parsed = self
+    fn with_parsed_add_stats(self, physical_stats: Option<&SchemaRef>, trusted: bool) -> Self {
+        let has_native = self
             .input_schema()
             .contains_col([ADD_NAME, STATS_PARSED_NAME]);
-        let add = [ADD_NAME];
-        match physical_stats {
-            Some(schema) => {
-                let field = StructField::nullable(STATS_PARSED, schema.as_ref().clone());
-                let expr = Expr::parse_json(col!("add.stats"), Arc::clone(schema));
-                if has_stats_parsed {
-                    self
-                } else {
-                    self.append_at(add, field, expr)
-                }
-            }
-            None => self,
-        }
+        let Some(schema) = physical_stats else {
+            return self;
+        };
+        let field = StructField::nullable(STATS_PARSED, schema.as_ref().clone());
+        let expr = parsed_stats_expr(schema, has_native, trusted);
+        // Normalize field order too: native checkpoints may provide partitions before stats.
+        self.drop_if_exists_at([ADD_NAME], STATS_PARSED)
+            .append_at([ADD_NAME], field, expr)
     }
 
     fn with_parsed_add_partition_values(self, physical_partitions: Option<&SchemaRef>) -> Self {
-        let has_partition_values_parsed = self
-            .input_schema()
-            .contains_col([ADD_NAME, PARTITION_VALUES_PARSED_NAME]);
-        let add = [ADD_NAME];
-        match (physical_partitions, has_partition_values_parsed) {
-            (Some(schema), false) => self.append_at(
-                add,
-                StructField::nullable(PARTITION_VALUES_PARSED, schema.as_ref().clone()),
-                Expr::map_to_struct(
-                    col!(ADD_NAME, PARTITION_VALUES),
-                    MapToStructOptions::default(),
-                ),
-            ),
-            (Some(_), true) | (None, _) => self,
-        }
+        let Some(schema) = physical_partitions else {
+            return self;
+        };
+        let field = StructField::nullable(PARTITION_VALUES_PARSED, schema.as_ref().clone());
+        let expr = Expr::map_to_struct(
+            col!(ADD_NAME, PARTITION_VALUES),
+            MapToStructOptions::default(),
+        );
+        self.drop_if_exists_at([ADD_NAME], PARTITION_VALUES_PARSED)
+            .append_at([ADD_NAME], field, expr)
     }
 }
 
@@ -838,22 +870,27 @@ mod tests {
             expect_native_partitions,
         );
 
-        let normalization = plan
+        let normalizations = plan
             .nodes
             .iter()
-            .rev()
-            .find_map(|node| match &node.op {
+            .filter_map(|node| match &node.op {
                 Operator::Project(project) if project.schema.field(IS_ADD).is_some() => {
                     Some(project.expr.to_string())
                 }
                 _ => None,
             })
-            .expect("checkpoint normalization project");
-        assert_eq!(
-            normalization.contains("MAP_TO_STRUCT"),
-            !expect_native_partitions
+            .collect::<Vec<_>>();
+        assert!(
+            normalizations
+                .iter()
+                .any(|expr| expr.contains("MAP_TO_STRUCT")),
+            "partitions must come from the logical string map"
         );
-        assert!(!normalization.contains("COALESCE"));
+        assert_eq!(
+            normalizations.iter().any(|expr| expr.contains("COALESCE")),
+            parsed_stats.is_some(),
+            "compatible parsed stats supply JSON synthesis"
+        );
         Ok(())
     }
 
